@@ -1,0 +1,13 @@
+{
+  "appId": "app.rns.spicetrade",
+  "appName": "Spice Trade",
+  "webDir": "www",
+  "server": {
+    "url": "https://rns-etrade.up.railway.app/mobile",
+    "androidScheme": "https",
+    "cleartext": false
+  },
+  "android": {
+    "allowMixedContent": false
+  }
+}

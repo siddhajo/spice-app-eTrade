@@ -1,0 +1,180 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Tax Invoice {{invoiceNo}}</title>
+<style>
+  /* A deliberately DIFFERENT look from classic.hbs — same data, new layout.
+     Demonstrates per-customer template selection via sales_invoice_template. */
+  /* A multi-page invoice is printed with "Page x of y" / "Continued on next
+     page.." in the page margins (see generateSalesInvoiceHtmlPDF), and CSS page
+     margins are what actually reserve the room for them — Chromium lets them
+     override the ones the print call asks for. Single page: unchanged. */
+  @page { size: A4; margin: {{#if paged}}30pt 0{{else}}0{{/if}}; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  /* Green accent to match the other Letterhead invoice formats (commission bill etc.).
+     --accent = solid green band/grand-total; --accent-soft = header/word fill. */
+  :root { --accent: #4e8a3a; --accent-soft: #e8f1e0; --line: #d7e0d1; }
+  /* Only the SIDE gutters live on <body>: horizontal padding applies to every
+     page, but vertical padding is spent once — on page 1's top and the last
+     page's bottom — so a spilled-over page butted against the paper edge. The
+     top/bottom page margins are carried by the .sheet wrapper's repeating
+     header/footer groups instead (see below). */
+  body {
+    font-family: Helvetica, Arial, sans-serif; font-size: 8.5pt; color: #222;
+    line-height: 1.35; padding: 0 24pt;
+    -webkit-print-color-adjust: exact; print-color-adjust: exact;
+  }
+  /* Per-page vertical margins. The document sits in a borderless wrapper table
+     whose header group opens every page with 24pt of air and whose footer group
+     reserves the same at the foot — Chromium repeats both on every page the
+     table spans. Kept as layout rather than @page margins because the Electron
+     backend prints with marginType:'none', which discards CSS page margins. */
+  .sheet { width: 100%; border-collapse: collapse; }
+  .sheet > thead { display: table-header-group; }
+  .sheet > tfoot { display: table-footer-group; }
+  .sheet > thead > tr > td, .sheet > tbody > tr > td, .sheet > tfoot > tr > td {
+    border: 0; padding: 0; text-align: left; font-weight: normal; vertical-align: top; }
+  .sheet .pagepad { height: 24pt; line-height: 24pt; font-size: 1pt; }
+  .band { background: var(--accent); color: #fff; padding: 14pt 16pt; border-radius: 6pt 6pt 0 0;
+          display: flex; align-items: center; gap: 12pt; }
+  .band img { width: 46pt; height: 46pt; object-fit: contain; background: #fff; border-radius: 4pt; padding: 2pt; }
+  .band .who { flex: 1; min-width: 0; }
+  .band .co { font-size: 13pt; font-weight: bold; letter-spacing: .3pt; line-height: 1.15; overflow-wrap: anywhere; }
+  .band .sub { font-size: 7.5pt; opacity: .9; }
+  .band .idp { white-space: nowrap; }   /* keep each LABEL VALUE pair unbroken */
+  .band .doctype { margin-left: auto; text-align: right; flex-shrink: 0; padding-left: 12pt; }
+  .band .doctype b { font-size: 12pt; letter-spacing: 1pt; white-space: nowrap; }
+  .meta { display: flex; gap: 0; border: 1pt solid var(--line); border-top: none; }
+  /* Each cell keeps its default min-width:auto, so with the nowrap value below
+     the cell grows to fit a long value (e.g. the SBL No) instead of wrapping it
+     to a second line — the value row always stays on a single line. */
+  .meta > div { flex: 1; padding: 7pt 12pt; border-right: 1pt solid var(--line); }
+  .meta > div:last-child { border-right: none; }
+  .meta .k { font-size: 7pt; text-transform: uppercase; color: #999; letter-spacing: .5pt; white-space: nowrap; }
+  .meta .v { font-size: 9.5pt; font-weight: bold; white-space: nowrap; }
+  .parties { display: flex; gap: 0; border: 1pt solid var(--line); border-top: none; }
+  .parties > div { flex: 1; padding: 9pt 12pt; }
+  .parties > div:first-child { border-right: 1pt solid var(--line); }
+  .parties .lbl { font-size: 7pt; text-transform: uppercase; color: var(--accent); font-weight: bold; letter-spacing: .5pt; }
+  .parties .nm { font-weight: bold; font-size: 9.5pt; margin-top: 2pt; }
+  .parties .ln { font-size: 8pt; color: #555; }
+  /* Party box (the partyBox helper) — name, street, town-PIN, state+code,
+     then the remaining details two per row. Fixed columns so the right-hand
+     values line up down the box. */
+  .parties .pb { width: 100%; table-layout: fixed; border-collapse: collapse; margin-top: 2pt; }
+  .parties .pb td { height: auto; font-size: 8pt; color: #555; padding: 0; vertical-align: top; white-space: nowrap; }
+  .parties .pb td[colspan] { white-space: normal; }
+  .parties .pb .pb-nm { font-weight: bold; font-size: 9.5pt; color: #222; }
+  table.items { width: 100%; border-collapse: collapse; margin-top: 10pt; border: 1pt solid var(--line); }
+  /* Pagination: when a long invoice spills onto a second page, repeat the
+     column header there and never split a single row across the break. */
+  table.items thead { display: table-header-group; }
+  table.items tr { page-break-inside: avoid; break-inside: avoid; }
+  table.items th { background: var(--accent-soft); color: var(--accent); font-size: 7.5pt;
+                   text-transform: uppercase; letter-spacing: .3pt; padding: 6pt 8pt; text-align: left;
+                   border-right: 0.75pt solid var(--line); }
+  table.items th:last-child, table.items td:last-child { border-right: none; }
+  table.items th.r, table.items td.r { text-align: right; }
+  table.items td { padding: 6pt 8pt; border-bottom: 0.75pt solid var(--line);
+                   border-right: 0.75pt solid var(--line); font-size: 8.5pt; }
+  table.items tbody tr:last-child td { border-bottom: 1pt solid var(--accent); }
+  .totbox { display: flex; justify-content: flex-end; margin-top: 10pt; }
+  .totbox table { border-collapse: collapse; min-width: 260pt; }
+  .totbox td { padding: 4pt 10pt; font-size: 9pt; }
+  .totbox td.k { color: #666; } .totbox td.v { text-align: right; font-weight: bold; }
+  .totbox tr.grand td { background: var(--accent); color: #fff; font-size: 11pt; }
+  .words { margin-top: 8pt; padding: 8pt 12pt; background: var(--accent-soft); border-radius: 4pt; font-size: 9pt; }
+  .foot { display: flex; justify-content: space-between; margin-top: 18pt; font-size: 8pt; color: #555; }
+  .foot .sig { text-align: right; }
+  .foot .sig .co { font-weight: bold; color: #222; }
+  .foot .sig .line { margin-top: 34pt; border-top: 0.75pt solid #999; padding-top: 3pt; }
+  /* Keep the whole closing block — totals, amount-in-words, bank/signature —
+     together so a page break can't strand "Grand Total" on its own page. If it
+     doesn't fit under the table it moves to the next page as one coherent unit. */
+  .summary-block { page-break-inside: avoid; break-inside: avoid; }
+</style>
+</head>
+<body>
+<table class="sheet">
+<thead><tr><td class="pagepad"></td></tr></thead>
+<tbody><tr><td>
+  <div class="band">
+    {{#if co.logoDataUri}}<img src="{{co.logoDataUri}}">{{/if}}
+    <div class="who">
+      <div class="co">{{co.name}}</div>
+      <div class="sub">{{co.address1}}{{#if co.place}}, {{co.place}}{{/if}} · {{co.stateName}}</div>
+      <div class="sub"><span class="idp">GSTIN {{co.gstin}}{{#if (or co.fssai (or co.pan co.sbl))}}·{{/if}}</span>{{#if co.fssai}} <span class="idp">FSSAI {{co.fssai}}{{#if (or co.pan co.sbl)}}·{{/if}}</span>{{/if}}{{#if co.pan}} <span class="idp">PAN {{co.pan}}{{#if co.sbl}}·{{/if}}</span>{{/if}}{{#if co.sbl}} <span class="idp">SBL {{co.sbl}}</span>{{/if}}</div>
+    </div>
+    <div class="doctype"><b>{{#if isProforma}}PROFORMA INVOICE{{else}}TAX INVOICE{{/if}}</b></div>
+  </div>
+
+  <div class="meta">
+    <div><div class="k">Invoice No</div><div class="v">{{invoiceNo}}</div></div>
+    <div><div class="k">Date</div><div class="v">{{date invoiceDate dateFormat}}</div></div>
+    <div><div class="k">State / Code</div><div class="v">{{co.stateName}} · {{co.stateCode}}</div></div>
+    <div><div class="k">SBL No</div><div class="v">{{co.sbl}}</div></div>
+  </div>
+
+  <div class="parties">
+    <div>
+      <div class="lbl">Bill To</div>
+      {{{partyBox billTo.block}}}
+    </div>
+    <div>
+      <div class="lbl">Ship To</div>
+      {{{partyBox ship.block}}}
+    </div>
+  </div>
+
+  <table class="items">
+    <thead><tr>
+      <th>#</th><th>Lot</th><th>Description</th>{{#if flags.showHsn}}<th>HSN</th>{{/if}}
+      <th class="r">Qty (Kg)</th><th class="r">Rate</th><th class="r">Amount</th>
+    </tr></thead>
+    <tbody>
+      {{#each rows}}
+      <tr>
+        <td>{{sl}}</td><td>{{lot}}</td><td>{{desc}}</td>{{#if ../flags.showHsn}}<td>{{hsn}}</td>{{/if}}
+        <td class="r">{{qty qty}}</td><td class="r">{{inr rate}}</td><td class="r">{{inr amount}}</td>
+      </tr>
+      {{/each}}
+      {{#if gunny}}<tr><td></td><td></td><td>{{gunny.desc}}</td>{{#if flags.showHsn}}<td>{{gunny.hsn}}</td>{{/if}}<td class="r">{{gunny.units}}</td><td class="r">{{fixed gunny.rate 2}}</td><td class="r">{{inr gunny.amount}}</td></tr>{{/if}}
+      {{#if transport}}<tr><td></td><td></td><td>{{transport.desc}}</td>{{#if flags.showHsn}}<td>{{transport.hsn}}</td>{{/if}}<td class="r">{{transport.units}}</td><td class="r">{{fixed transport.rate 2}}</td><td class="r">{{inr transport.amount}}</td></tr>{{/if}}
+      {{#if insurance}}<tr><td></td><td></td><td>{{insurance.desc}}</td>{{#if flags.showHsn}}<td>{{insurance.hsn}}</td>{{/if}}<td></td><td class="r">{{fixed insurance.rate 2}}</td><td class="r">{{inr insurance.amount}}</td></tr>{{/if}}
+    </tbody>
+  </table>
+
+  <div class="summary-block">
+  {{#with summary}}
+  <div class="totbox"><table>
+    <tr><td class="k">Taxable Value</td><td class="v">{{inr taxableValue}}</td></tr>
+    {{#if ../flags.isInter}}
+      <tr><td class="k">IGST {{../gstRate}}%</td><td class="v">{{inr igst}}</td></tr>
+    {{else}}
+      <tr><td class="k">CGST {{../gstHalf}}%</td><td class="v">{{inr cgst}}</td></tr>
+      <tr><td class="k">SGST {{../gstHalf}}%</td><td class="v">{{inr sgst}}</td></tr>
+    {{/if}}
+    <tr><td class="k">Round Off</td><td class="v">{{inr roundDiff}}</td></tr>
+    <tr class="grand"><td>Grand Total</td><td class="v">{{inr grandTotal}}</td></tr>
+  </table></div>
+  <div class="words"><b>In words:</b> INR {{words grandTotal}} Only</div>
+  {{/with}}
+
+  <div class="foot">
+    <div>
+      {{#if bank}}<div><b>Bank</b>: {{bank.name}} · A/c {{bank.acct}} · IFSC: {{bank.ifsc}}</div>{{/if}}
+      <div style="margin-top:6pt">Declaration: We declare that this invoice shows the actual price of the goods described and that all particulars are true and correct.</div>
+    </div>
+    <div class="sig">
+      <div class="co">for {{forCompany}}</div>
+      <div class="line">Authorised Signatory</div>
+    </div>
+  </div>
+  </div>
+</td></tr></tbody>
+<tfoot><tr><td class="pagepad"></td></tr></tfoot>
+</table>
+</body>
+</html>
