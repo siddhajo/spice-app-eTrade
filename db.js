@@ -77,6 +77,71 @@ function flushSave() {
 }
 
 /**
+ * One-time upgrade of a database written by the Auction app.
+ *
+ * The Trade app is a copy of the Auction app with "auction" renamed to
+ * "trade". A config.db carried over from the Auction app (an old volume, or
+ * an uploaded backup) still has the `auctions` / `auction_rates` tables,
+ * `auction_id` columns and `*auction*` setting keys, and startup then dies
+ * on the first statement that names a trade column ("no such column:
+ * trade_id"). This renames them in place, keeping every row. It does
+ * nothing on a Trade database, so it is safe to run on every start.
+ * Returns true when it changed anything.
+ */
+function upgradeAuctionDb(db) {
+  const q = (sql) => {
+    const r = db.exec(sql);
+    return r && r[0] ? r[0].values : [];
+  };
+  const ident = (n) => '"' + String(n).replace(/"/g, '""') + '"';
+  const tables = () => new Set(q("SELECT name FROM sqlite_master WHERE type='table'").map(r => r[0]));
+  let t = tables();
+  const legacy =
+    t.has('auctions') || t.has('auction_rates') ||
+    [...t].some(name => q(`PRAGMA table_info(${ident(name)})`).some(c => /auction/i.test(c[1])));
+  if (!legacy) return false;
+
+  db.run('PRAGMA foreign_keys = OFF;');
+  db.run('BEGIN');
+  try {
+    for (const [from, to] of [['auctions', 'trades'], ['auction_rates', 'trade_rates']]) {
+      if (t.has(from) && !t.has(to)) db.run(`ALTER TABLE ${ident(from)} RENAME TO ${ident(to)}`);
+    }
+    t = tables();
+    // Old index names (idx_lots_auction, …): drop them; startup recreates
+    // the trade-named ones. Renaming a column keeps its indexes working, so
+    // this only avoids a duplicate index per column.
+    for (const [name] of q("SELECT name FROM sqlite_master WHERE type='index' AND name LIKE '%auction%' AND name NOT LIKE 'sqlite_%'")) {
+      db.run(`DROP INDEX IF EXISTS ${ident(name)}`);
+    }
+    for (const name of t) {
+      if (name.startsWith('sqlite_')) continue;
+      const cols = q(`PRAGMA table_info(${ident(name)})`).map(c => c[1]);
+      for (const col of cols) {
+        if (!/auction_id/i.test(col)) continue;
+        const to = col.replace(/auction_id/i, 'trade_id');
+        if (!cols.includes(to)) db.run(`ALTER TABLE ${ident(name)} RENAME COLUMN ${ident(col)} TO ${ident(to)}`);
+      }
+    }
+    // Setting keys and per-user screen overrides: flag_auction_desk →
+    // flag_trade_desk, default_auction_id → default_trade_id, and so on.
+    if (t.has('company_settings')) {
+      db.run(`UPDATE OR IGNORE company_settings SET key = REPLACE(key, 'auction', 'trade') WHERE key LIKE '%auction%'`);
+      db.run(`DELETE FROM company_settings WHERE key LIKE '%auction%'`);
+    }
+    if (t.has('user_screen_flags')) {
+      db.run(`UPDATE OR IGNORE user_screen_flags SET flag_key = REPLACE(flag_key, 'auction', 'trade') WHERE flag_key LIKE '%auction%'`);
+      db.run(`DELETE FROM user_screen_flags WHERE flag_key LIKE '%auction%'`);
+    }
+    db.run('COMMIT');
+  } catch (e) {
+    try { db.run('ROLLBACK'); } catch (_) {}
+    throw new Error('Upgrading the Auction database to Trade failed: ' + e.message);
+  }
+  return true;
+}
+
+/**
  * Initialize the database. async/await is necessary because sql.js loads
  * its WASM module asynchronously.
  */
@@ -93,6 +158,21 @@ async function initDb() {
   if (fs.existsSync(DB_PATH)) {
     const buf = fs.readFileSync(DB_PATH);
     rawDb = new SQL.Database(buf);
+    // A database from the Auction app: keep a copy of the file as it was,
+    // then rename its auction tables, columns and keys to the trade ones.
+    let legacyCopy = null;
+    try {
+      const r = rawDb.exec("SELECT 1 FROM sqlite_master WHERE type='table' AND name IN ('auctions','auction_rates') LIMIT 1");
+      if (r && r[0]) {
+        legacyCopy = DB_PATH + '.auction-backup-' + new Date().toISOString().replace(/[:.]/g, '-');
+        fs.writeFileSync(legacyCopy, buf);
+      }
+    } catch (_) {}
+    if (upgradeAuctionDb(rawDb)) {
+      fs.writeFileSync(DB_PATH + '.tmp', Buffer.from(rawDb.export()));
+      fs.renameSync(DB_PATH + '.tmp', DB_PATH);
+      console.log('[db] Upgraded an Auction app database to Trade' + (legacyCopy ? ' (original kept at ' + legacyCopy + ')' : ''));
+    }
   } else {
     rawDb = new SQL.Database();
   }
@@ -2379,6 +2459,9 @@ async function replaceFromBuffer(buf) {
     test.close();
     throw new Error('Integrity check failed: ' + e.message);
   }
+  // A backup taken in the Auction app: rename its auction tables and
+  // columns so the Trade app can read it.
+  try { upgradeAuctionDb(test); } catch (e) { test.close(); throw e; }
   // Flush any pending writes from the current DB before replacing it.
   flushSave();
   // Close the live DB and swap.
